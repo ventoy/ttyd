@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [loongarch64]
+        target: [i686, x86_64, arm, armhf, aarch64, loongarch64, mips, mipsel, mips64, mips64el, s390x, win32]
     steps:
       - uses: actions/checkout@v4
       - name: Install packages
