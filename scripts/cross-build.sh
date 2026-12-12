@@ -28,17 +28,19 @@ LIBWEBSOCKETS_VERSION="${LIBWEBSOCKETS_VERSION:-4.5.7}"
 build_zlib() {
     echo "=== Building zlib-${ZLIB_VERSION} (${TARGET})..."
     # zlib.net only keeps the newest release at the site root; older versions
-    # are archived under /fossils/. The GitHub mirror is a last-resort fallback.
+    # are archived under /fossils/. Some CDN edges answer 200 with an HTML
+    # error page, so validate the payload is a real gzip before accepting it.
     local url tarball="${BUILD_DIR}/zlib-${ZLIB_VERSION}.tar.gz"
     for url in \
         "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" \
         "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" \
         "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"; do
-        if curl -fSsL "$url" -o "$tarball"; then
+        if curl -fSsL "$url" -o "$tarball" 2>/dev/null && gzip -t "$tarball" 2>/dev/null; then
             echo "=== zlib downloaded from $url"
             break
         fi
         echo "=== zlib not available at $url, trying next mirror..."
+        rm -f "$tarball"
     done
     tar xzf "$tarball" -C "${BUILD_DIR}"
     pushd "${BUILD_DIR}"/zlib-"${ZLIB_VERSION}"
@@ -208,23 +210,31 @@ build() {
             toolchain_url="${MUSL_CC_URL}/${TARGET}-cross.tgz"
         fi
 
-        if [ -n "${TOOLCHAIN_STRIP_COMPONENTS}" ]; then
-            strip_components="${TOOLCHAIN_STRIP_COMPONENTS}"
-        elif [ "$ALIAS" = "win32" ]; then
-            strip_components=2
-        else
-            strip_components=1
-        fi
-
         echo "=== Installing toolchain ${ALIAS} (${TARGET}) from ${toolchain_url}..."
+        # Extract into a scratch dir and locate the real bin/<triplet>-gcc
+        # instead of assuming a fixed top-level layout (strip-components).
+        toolchain_tmp="$(mktemp -d)"
         case "${toolchain_url}" in
             *.tar.xz|*.txz)
-                curl -fSsL "${toolchain_url}" | tar -xJ -C "${CROSS_ROOT}" --strip-components="${strip_components}"
+                curl -fSsL "${toolchain_url}" | tar -xJ -C "${toolchain_tmp}"
                 ;;
             *)
-                curl -fSsL "${toolchain_url}" | tar -xz -C "${CROSS_ROOT}" --strip-components="${strip_components}"
+                curl -fSsL "${toolchain_url}" | tar -xz -C "${toolchain_tmp}"
                 ;;
         esac
+
+        gcc_path="$(find "${toolchain_tmp}" -name "${TARGET}-gcc" | head -n1 || true)"
+        if [ -z "${gcc_path}" ]; then
+            echo "=== ERROR: cannot find ${TARGET}-gcc inside ${toolchain_url}" >&2
+            find "${toolchain_tmp}" -maxdepth 3 -type d >&2
+            rm -rf "${toolchain_tmp}"
+            exit 1
+        fi
+        toolchain_root="$(dirname "$(dirname "${gcc_path}")")"
+        echo "=== Toolchain root: ${toolchain_root}"
+        cp -a "${toolchain_root}/." "${CROSS_ROOT}/"
+        rm -rf "${toolchain_tmp}"
+        hash -r
     fi
 
     echo "=== Building target ${ALIAS} (${TARGET})..."
@@ -253,8 +263,13 @@ case ${BUILD_TARGET} in
 esac
 
 case ${BUILD_TARGET} in
-    i686|x86_64|aarch64|loongarch64|mips|mipsel|mips64|mips64el|powerpc64|powerpc64le|s390x)
+    i686|x86_64|aarch64|mips|mipsel|mips64|mips64el|powerpc64|powerpc64le|s390x)
         build "${BUILD_TARGET}-linux-musl" "${BUILD_TARGET}"
+        ;;
+    loongarch64)
+        # loong64/cross-tools ships its binaries as loongarch64-unknown-linux-musl-*,
+        # so TARGET must match that triplet (not the shorter *-linux-musl form).
+        build loongarch64-unknown-linux-musl "${BUILD_TARGET}"
         ;;
     arm)
         build "${BUILD_TARGET}-linux-musleabi" "${BUILD_TARGET}"
