@@ -1,7 +1,14 @@
 #!/bin/bash
 #
-# Example:
+# Examples:
 #         env BUILD_TARGET=mips ./scripts/cross-build.sh
+#         env BUILD_TARGET=loongarch64 ./scripts/cross-build.sh
+#
+# Toolchain selection:
+#   - If <target>-gcc is already in PATH, it is used as-is (no download).
+#   - Otherwise TOOLCHAIN_URL can point to a toolchain tarball; use
+#     TOOLCHAIN_STRIP_COMPONENTS to control extraction depth.
+#   - loongarch64 defaults to the prebuilt musl toolchain from loong64/cross-tools.
 #
 set -eo pipefail
 
@@ -9,6 +16,8 @@ CROSS_ROOT="${CROSS_ROOT:-/opt/cross}"
 STAGE_ROOT="${STAGE_ROOT:-/opt/stage}"
 BUILD_ROOT="${BUILD_ROOT:-/opt/build}"
 BUILD_TARGET="${BUILD_TARGET:-x86_64}"
+TOOLCHAIN_URL="${TOOLCHAIN_URL:-}"
+TOOLCHAIN_STRIP_COMPONENTS="${TOOLCHAIN_STRIP_COMPONENTS:-}"
 
 ZLIB_VERSION="${ZLIB_VERSION:-1.3.2}"
 JSON_C_VERSION="${JSON_C_VERSION:-0.18}"
@@ -20,7 +29,9 @@ build_zlib() {
     echo "=== Building zlib-${ZLIB_VERSION} (${TARGET})..."
     curl -fSsLo- "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
     pushd "${BUILD_DIR}"/zlib-"${ZLIB_VERSION}"
-        env CHOST="${TARGET}" ./configure --static --archs="-fPIC" --prefix="${STAGE_DIR}" --disable-crcvx
+        # CHOST alone is not enough: zlib's configure falls back to the host cc
+        # for toolchains it does not know about (e.g. loongarch64).
+        env CC="${TARGET}-gcc" CHOST="${TARGET}" ./configure --static --archs="-fPIC" --prefix="${STAGE_DIR}" --disable-crcvx
         make -j"$(nproc)" install
     popd
 }
@@ -47,6 +58,7 @@ map_openssl_target() {
         x86_64) echo linux-x86_64 ;;
         arm|armhf|armv7l) echo linux-armv4 ;;
         aarch64) echo linux-aarch64 ;;
+        loongarch64) echo linux64-loongarch64 ;;
         mips|mipsel) echo linux-mips32 ;;
         mips64|mips64el) echo linux64-mips64 ;;
         powerpc64) echo linux-ppc64 ;;
@@ -161,18 +173,46 @@ build() {
     STAGE_DIR="${STAGE_ROOT}/${TARGET}"
     BUILD_DIR="${BUILD_ROOT}/${TARGET}"
     MUSL_CC_URL="https://github.com/tsl0922/musl-toolchains/releases/download/2021-11-23"
-    COMPONENTS="1"
     SYSTEM="Linux"
 
     if [ "$ALIAS" = "win32" ]; then
-        COMPONENTS=2
         SYSTEM="Windows"
     fi
 
-    echo "=== Installing toolchain ${ALIAS} (${TARGET})..."
+    mkdir -p "${CROSS_ROOT}"
+    export PATH="${CROSS_ROOT}/bin:${PATH}"
 
-    mkdir -p "${CROSS_ROOT}" && export PATH="${PATH}:${CROSS_ROOT}/bin"
-    curl -fSsLo- "${MUSL_CC_URL}/${TARGET}-cross.tgz" | tar xz -C "${CROSS_ROOT}" --strip-components=${COMPONENTS}
+    if command -v "${TARGET}-gcc" >/dev/null 2>&1; then
+        echo "=== Using toolchain already installed: $(command -v "${TARGET}-gcc")"
+    else
+        if [ -n "${TOOLCHAIN_URL}" ]; then
+            toolchain_url="${TOOLCHAIN_URL}"
+        elif [ "${TARGET}" = "loongarch64-unknown-linux-musl" ]; then
+            # loong64/cross-tools stable: GCC 14.4.0 + musl 1.2.5.
+            # Release tarballs contain one top-level target directory.
+            toolchain_url="https://github.com/loong64/cross-tools/releases/download/20261124/x86_64-cross-tools-loongarch64-unknown-linux-musl-stable.tar.xz"
+        else
+            toolchain_url="${MUSL_CC_URL}/${TARGET}-cross.tgz"
+        fi
+
+        if [ -n "${TOOLCHAIN_STRIP_COMPONENTS}" ]; then
+            strip_components="${TOOLCHAIN_STRIP_COMPONENTS}"
+        elif [ "$ALIAS" = "win32" ]; then
+            strip_components=2
+        else
+            strip_components=1
+        fi
+
+        echo "=== Installing toolchain ${ALIAS} (${TARGET}) from ${toolchain_url}..."
+        case "${toolchain_url}" in
+            *.tar.xz|*.txz)
+                curl -fSsL "${toolchain_url}" | tar -xJ -C "${CROSS_ROOT}" --strip-components="${strip_components}"
+                ;;
+            *)
+                curl -fSsL "${toolchain_url}" | tar -xz -C "${CROSS_ROOT}" --strip-components="${strip_components}"
+                ;;
+        esac
+    fi
 
     echo "=== Building target ${ALIAS} (${TARGET})..."
 
@@ -196,10 +236,11 @@ case ${BUILD_TARGET} in
     armv7) BUILD_TARGET="armv7l" ;;
     ppc64) BUILD_TARGET="powerpc64" ;;
     ppc64le) BUILD_TARGET="powerpc64le" ;;
+    loong64) BUILD_TARGET="loongarch64" ;;
 esac
 
 case ${BUILD_TARGET} in
-    i686|x86_64|aarch64|mips|mipsel|mips64|mips64el|powerpc64|powerpc64le|s390x)
+    i686|x86_64|aarch64|loongarch64|mips|mipsel|mips64|mips64el|powerpc64|powerpc64le|s390x)
         build "${BUILD_TARGET}-linux-musl" "${BUILD_TARGET}"
         ;;
     arm)
