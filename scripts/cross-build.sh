@@ -12,7 +12,6 @@
 #
 set -eo pipefail
 
-
 CROSS_ROOT="${CROSS_ROOT:-/opt/cross}"
 STAGE_ROOT="${STAGE_ROOT:-/opt/stage}"
 BUILD_ROOT="${BUILD_ROOT:-/opt/build}"
@@ -28,7 +27,20 @@ LIBWEBSOCKETS_VERSION="${LIBWEBSOCKETS_VERSION:-4.5.7}"
 
 build_zlib() {
     echo "=== Building zlib-${ZLIB_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    # zlib.net only keeps the newest release at the site root; older versions
+    # are archived under /fossils/. The GitHub mirror is a last-resort fallback.
+    local url tarball="${BUILD_DIR}/zlib-${ZLIB_VERSION}.tar.gz"
+    for url in \
+        "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" \
+        "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" \
+        "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"; do
+        if curl -fSsL "$url" -o "$tarball"; then
+            echo "=== zlib downloaded from $url"
+            break
+        fi
+        echo "=== zlib not available at $url, trying next mirror..."
+    done
+    tar xzf "$tarball" -C "${BUILD_DIR}"
     pushd "${BUILD_DIR}"/zlib-"${ZLIB_VERSION}"
         # CHOST alone is not enough: zlib's configure falls back to the host cc
         # for toolchains it does not know about (e.g. loongarch64).
