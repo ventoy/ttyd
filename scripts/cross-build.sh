@@ -2,6 +2,11 @@
 #
 # Example:
 #         env BUILD_TARGET=mips ./scripts/cross-build.sh
+#         env BUILD_TARGET=loongarch64 ./scripts/cross-build.sh
+#
+# The loongarch64 target has no toolchain in tsl0922/musl-toolchains, so it
+# defaults to the loong64/cross-tools musl toolchain. Override the download
+# with TOOLCHAIN_URL=<tarball> if you prefer to host it yourself.
 #
 set -eo pipefail
 
@@ -9,6 +14,7 @@ CROSS_ROOT="${CROSS_ROOT:-/opt/cross}"
 STAGE_ROOT="${STAGE_ROOT:-/opt/stage}"
 BUILD_ROOT="${BUILD_ROOT:-/opt/build}"
 BUILD_TARGET="${BUILD_TARGET:-x86_64}"
+TOOLCHAIN_URL="${TOOLCHAIN_URL:-}"
 
 ZLIB_VERSION="${ZLIB_VERSION:-1.3.1}"
 JSON_C_VERSION="${JSON_C_VERSION:-0.17}"
@@ -18,9 +24,29 @@ LIBWEBSOCKETS_VERSION="${LIBWEBSOCKETS_VERSION:-4.3.3}"
 
 build_zlib() {
     echo "=== Building zlib-${ZLIB_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    # zlib.net only keeps the newest release at the site root; older versions are
+    # archived under /fossils/. The GitHub mirror is a last-resort fallback.
+    # Verify the payload with gzip -t: some CDN edges answer 200 with an HTML
+    # error page, which `curl -f` does not catch.
+    local url tarball="${BUILD_DIR}/zlib-${ZLIB_VERSION}.tar.gz"
+    rm -f "$tarball"
+    for url in \
+        "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" \
+        "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" \
+        "https://github.com/madler/zlib/archive/refs/tags/v${ZLIB_VERSION}.tar.gz"; do
+        if curl -fSsL "$url" -o "$tarball" && gzip -t "$tarball" 2>/dev/null; then
+            echo "=== zlib downloaded from $url"
+            break
+        fi
+        echo "=== zlib not available at $url, trying next mirror..."
+        rm -f "$tarball"
+    done
+    [ -s "$tarball" ] || { echo "ERROR: cannot download zlib-${ZLIB_VERSION}" >&2; exit 1; }
+    tar xzf "$tarball" -C "${BUILD_DIR}"
+    # zlib's configure falls back to the host `cc` for unknown triplets, which
+    # produces a host-arch libz.a and breaks the link. Force the cross compiler.
     pushd "${BUILD_DIR}"/zlib-"${ZLIB_VERSION}"
-        env CHOST="${TARGET}" ./configure --static --archs="-fPIC" --prefix="${STAGE_DIR}"
+        env CC="${TARGET}-gcc" CHOST="${TARGET}" ./configure --static --archs="-fPIC" --prefix="${STAGE_DIR}"
         make -j"$(nproc)" install
     popd
 }
@@ -135,18 +161,48 @@ build() {
     STAGE_DIR="${STAGE_ROOT}/${TARGET}"
     BUILD_DIR="${BUILD_ROOT}/${TARGET}"
     MUSL_CC_URL="https://github.com/tsl0922/musl-toolchains/releases/download/2021-11-23"
-    COMPONENTS="1"
     SYSTEM="Linux"
 
     if [ "$ALIAS" = "win32" ]; then
-        COMPONENTS=2
         SYSTEM="Windows"
     fi
 
-    echo "=== Installing toolchain ${ALIAS} (${TARGET})..."
+    mkdir -p "${CROSS_ROOT}" && export PATH="${CROSS_ROOT}/bin:${PATH}"
 
-    mkdir -p "${CROSS_ROOT}" && export PATH="${PATH}:${CROSS_ROOT}/bin"
-    curl -fSsLo- "${MUSL_CC_URL}/${TARGET}-cross.tgz" | tar xz -C "${CROSS_ROOT}" --strip-components=${COMPONENTS}
+    if command -v "${TARGET}-gcc" >/dev/null 2>&1; then
+        echo "=== Using toolchain already in PATH: $(command -v "${TARGET}-gcc")"
+    else
+        if [ -n "${TOOLCHAIN_URL}" ]; then
+            toolchain_url="${TOOLCHAIN_URL}"
+        elif [ "${TARGET}" = "loongarch64-unknown-linux-musl" ]; then
+            # Not present in tsl0922/musl-toolchains; use the loong64 community
+            # musl toolchain (GCC 14.4 + musl 1.2.5, static, x86_64 hosted).
+            toolchain_url="https://github.com/loong64/cross-tools/releases/download/20261124/x86_64-cross-tools-loongarch64-unknown-linux-musl-stable.tar.xz"
+        else
+            toolchain_url="${MUSL_CC_URL}/${TARGET}-cross.tgz"
+        fi
+
+        echo "=== Installing toolchain ${ALIAS} (${TARGET}) from ${toolchain_url}..."
+
+        # Extract into a temp dir and locate the real bin/<triplet>-gcc instead of
+        # assuming a fixed tarball layout (--strip-components differs per vendor).
+        tmp="$(mktemp -d)"
+        case "${toolchain_url}" in
+            *.tar.xz|*.txz) curl -fSsL "${toolchain_url}" | tar -xJ -C "${tmp}" ;;
+            *)              curl -fSsL "${toolchain_url}" | tar -xz -C "${tmp}" ;;
+        esac
+        # -print -quit instead of `| head`: under `set -o pipefail` the SIGPIPE
+        # from head makes the pipeline look like a failure.
+        gcc_path="$(find "${tmp}" -name "${TARGET}-gcc" -print -quit)"
+        if [ -z "${gcc_path}" ]; then
+            echo "ERROR: no ${TARGET}-gcc found in ${toolchain_url}" >&2
+            exit 1
+        fi
+        cp -a "$(dirname "$(dirname "${gcc_path}")")/." "${CROSS_ROOT}/"
+        rm -rf "${tmp}"
+        hash -r
+        echo "=== Toolchain root: $(dirname "$(dirname "$(command -v "${TARGET}-gcc")")")"
+    fi
 
     echo "=== Building target ${ALIAS} (${TARGET})..."
 
@@ -168,11 +224,17 @@ case ${BUILD_TARGET} in
     amd64) BUILD_TARGET="x86_64" ;;
     arm64) BUILD_TARGET="aarch64" ;;
     armv7) BUILD_TARGET="armv7l" ;;
+    loong64) BUILD_TARGET="loongarch64" ;;
 esac
 
 case ${BUILD_TARGET} in
     i686|x86_64|aarch64|mips|mipsel|mips64|mips64el|s390x)
         build "${BUILD_TARGET}-linux-musl" "${BUILD_TARGET}"
+        ;;
+    loongarch64)
+        # Must match the compiler name shipped by loong64/cross-tools
+        # (loongarch64-unknown-linux-musl-gcc), not the plain -linux-musl triplet.
+        build loongarch64-unknown-linux-musl "${BUILD_TARGET}"
         ;;
     arm)
         build "${BUILD_TARGET}-linux-musleabi" "${BUILD_TARGET}"
