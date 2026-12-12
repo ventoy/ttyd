@@ -72,10 +72,15 @@ build_mbedtls() {
     curl -fSsLo- "https://github.com/ARMmbed/mbedtls/archive/v${MBEDTLS_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
     pushd "${BUILD_DIR}/mbedtls-${MBEDTLS_VERSION}"
         rm -rf build && mkdir -p build && cd build
+        # ENABLE_PROGRAMS must be OFF as well: the sample programs pull in
+        # tests/include/test/macros.h, which compiles with -Werror and trips
+        # newer GCC warnings (e.g. -Wcalloc-transposed-args on GCC 14).
+        # We only need the static libraries, so skipping them is also faster.
         cmake -DCMAKE_TOOLCHAIN_FILE="${BUILD_DIR}/cross-${TARGET}.cmake" \
             -DCMAKE_BUILD_TYPE=RELEASE \
             -DCMAKE_INSTALL_PREFIX="${STAGE_DIR}" \
             -DENABLE_TESTING=OFF \
+            -DENABLE_PROGRAMS=OFF \
             ..
         make -j"$(nproc)" install
     popd
