@@ -41,6 +41,18 @@ jobs:
           name: buildlog.${{ matrix.target }}
           path: build.log
           if-no-files-found: ignore
+      - name: Show build errors
+        if: failure()
+        run: |
+          {
+            echo '### build.log tail'
+            echo '```'
+            tail -80 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -n -iE "error:|undefined reference|cannot find|No such file" build.log | tail -10 | while IFS= read -r line; do
+            echo "::error file=scripts/cross-build.sh::${line}"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: ttyd.${{ matrix.target }}
